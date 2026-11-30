@@ -91,23 +91,23 @@
   "homepage": "https://github.com/decaf-ts/for-pouch#readme",
   "devDependencies": {
     "@decaf-ts/cli": "^0.14.0",
-    "@decaf-ts/for-nano": "^0.16.0",
-    "@decaf-ts/utils": "^2.0.6",
+    "@decaf-ts/for-nano": "^0.17.1",
+    "@decaf-ts/utils": "^2.3.0",
     "@types/jest": "^30.0.0",
     "@types/pouchdb": "^6.4.2",
     "@types/pouchdb-core": "^7.0.15",
     "@types/transform-pouch": "^1.0.6",
-    "@decaf-ts/for-testing": "^1.3.7"
+    "@decaf-ts/for-testing": "^1.4.0"
   },
   "dependencies": {
-    "@decaf-ts/decoration": "^0.20.1",
-    "@decaf-ts/decorator-validation": "^1.24.4",
-    "@decaf-ts/core": "^0.34.6",
-    "@decaf-ts/db-decorators": "^0.20.1",
-    "@decaf-ts/for-couchdb": "^0.18.1",
-    "@decaf-ts/injectable-decorators": "^1.21.1",
+    "@decaf-ts/decoration": "^0.20.2",
+    "@decaf-ts/decorator-validation": "^1.26.0",
+    "@decaf-ts/core": "^0.40.0",
+    "@decaf-ts/db-decorators": "^0.21.0",
+    "@decaf-ts/for-couchdb": "^0.19.0",
+    "@decaf-ts/injectable-decorators": "^1.22.0",
     "@decaf-ts/logging": "^0.30.3",
-    "@decaf-ts/transactional-decorators": "^0.14.1",
+    "@decaf-ts/transactional-decorators": "^0.15.0",
     "pouchdb-core": "^9.0.0",
     "pouchdb-find": "^9.0.0"
   },
@@ -121,6 +121,14 @@
     "pouchdb-replication": "^9.0.0"
   },
   "overrides": {
+    "@decaf-ts/core": "$@decaf-ts/core",
+    "@decaf-ts/db-decorators": "$@decaf-ts/db-decorators",
+    "@decaf-ts/decoration": "$@decaf-ts/decoration",
+    "@decaf-ts/decorator-validation": "$@decaf-ts/decorator-validation",
+    "@decaf-ts/injectable-decorators": "$@decaf-ts/injectable-decorators",
+    "@decaf-ts/logging": "$@decaf-ts/logging",
+    "@decaf-ts/transactional-decorators": "$@decaf-ts/transactional-decorators",
+    "@decaf-ts/for-couchdb": "$@decaf-ts/for-couchdb",
     "open": "^11.0.4",
     "glob": "^14.0.4",
     "minimatch": "^11.0.5",
