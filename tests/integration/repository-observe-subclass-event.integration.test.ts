@@ -150,4 +150,25 @@ describe("Repository observer subclass events", () => {
     expect(subclassCreates[0][2]).toEqual(id);
     expect(eventTable(subclassCreates[0])).toEqual(TABLE);
   });
+
+  it("notifies the observer when a remote event identifies the model by name", async () => {
+    const id = Date.now();
+    const ctx = await adapter.context(OperationKeys.CREATE, {}, Token);
+    await adapter.updateObservers(Token.name, OperationKeys.CREATE, id, ctx);
+    await waitFor(() => subclassEvents.length > 0, 3000);
+
+    expect(subclassEvents).toHaveLength(1);
+    expect(subclassEvents[0][1]).toBe(OperationKeys.CREATE);
+  });
+
+  it("matches event filters by table name and by model name", async () => {
+    const ctx = await adapter.context(OperationKeys.CREATE, {}, Token);
+    const filter = subclassRepo.filters.onlyOnCreate;
+
+    expect(filter(TABLE, OperationKeys.CREATE, 1, ctx)).toBe(true);
+    expect(filter(Token.name, OperationKeys.CREATE, 1, ctx)).toBe(true);
+    expect(filter(Token, OperationKeys.CREATE, 1, ctx)).toBe(true);
+    expect(filter("unrelated", OperationKeys.CREATE, 1, ctx)).toBe(false);
+    expect(filter(Token.name, OperationKeys.UPDATE, 1, ctx)).toBe(false);
+  });
 });
