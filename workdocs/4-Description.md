@@ -2,7 +2,7 @@
 
 This package integrates PouchDB with the decaf-ts data and decorator ecosystem. It provides:
 - A concrete PouchAdapter that implements persistence against a PouchDB backend (local or remote CouchDB-compatible server).
-- A typed PouchRepository alias for convenience when working with decaf-ts Repository and Mango queries.
+- A typed PouchRepository class for convenience when working with decaf-ts Repository and Mango queries.
 - Configuration and flag types tailored for PouchDB usage.
 - A module entry that wires flavour-specific decorations for createdBy/updatedBy when the module is loaded.
 
@@ -22,21 +22,23 @@ API Inventory by File
 - DefaultLocalStoragePath: string = "local_dbs" — Default path for local PouchDB storage when running without a remote host.
 
 2) src/types.ts
-- interface PouchFlags extends RepositoryFlags
+- interface PouchFlags extends AdapterFlags
   - UUID: string — a per-operation/user identifier injected in Context and used by createdBy/updatedBy decoration.
+  - forceNamedIndexes?: boolean — attach generated named CouchDB indexes to Mango queries (defaults to enabled).
 - type PouchConfig
-  - user?: string — remote username.
-  - password?: string — remote password.
-  - host?: string — remote host.
+  - couchUser?: string / couchPassword?: string — current remote credentials.
+  - user?: string / password?: string — deprecated aliases for couchUser/couchPassword.
+  - adminUser?: string / adminPassword?: string — optional privileged credentials used for index creation.
+  - host?: string — remote host (and optional port).
   - protocol?: "http" | "https" — remote protocol.
   - port?: number — remote port (optional if in host).
   - dbName: string — database name.
-  - storagePath?: string — base path for local databases.
+  - storagePath?: string — base path for local databases (defaults to DefaultLocalStoragePath).
   - plugins: any[] — list of PouchDB plugins to register before client creation.
 
 3) src/PouchRepository.ts
-- type PouchRepository<M extends Model> = Repository<M, MangoQuery, PouchAdapter>
-  - Convenience alias that binds the decaf-ts Repository with MangoQuery and the PouchAdapter backend.
+- class PouchRepository<M extends Model> extends CouchDBRepository<M, PouchAdapter>
+  - Repository implementation for Pouch-backed models; overrides flags and preserves CouchDB revision metadata through the parent CouchDBRepository.
 
 4) src/adapter.ts
 - function createdByOnPouchCreateUpdate<M, R, V>(this: R, context: Context<PouchFlags>, data: V, key: keyof M, model: M): Promise<void>
@@ -45,26 +47,26 @@ API Inventory by File
   - constructor(config: PouchConfig, alias?: string)
     - Initializes the adapter with configuration and optional alias.
   - getClient(): PouchDB.Database
-    - Lazy client getter; registers provided plugins; creates local or remote client.
+    - Lazy public client getter; registers provided plugins; creates local or remote client.
   - flags(operation, model, flags?): Context<PouchFlags>
     - Prepares operation context and attaches Pouch-specific flags when required.
   - index(models: Constructor<Model>[]): Promise<CreateIndexResponse[]>
     - Generates remote/local indexes based on @index decorators in the given models.
   - initialize(): Promise<CreateIndexResponse[]>
     - Inherited via CouchDBAdapter; here used in tests to create indexes for sorting. (Called on the adapter instance.)
-  - create(tableName: string, id: Id, model: Model): Promise<Model>
-  - createAll(tableName: string, ids: Id[], models: Model[]): Promise<Model[]>
-  - read(tableName: string, id: Id): Promise<Model>
-  - readAll(tableName: string, ids: Id[]): Promise<Model[]>
-  - update(tableName: string, id: Id, model: Model): Promise<Model>
-  - updateAll(tableName: string, ids: Id[], models: Model[]): Promise<Model[]>
-  - delete(tableName: string, id: Id): Promise<Model>
-  - deleteAll(tableName: string, ids: Id[]): Promise<Model[]>
+  - create<M extends Model>(clazz: Constructor<M>, id: Id, model: Record<string, any>, ...args): Promise<Record<string, any>>
+  - createAll<M extends Model>(clazz: Constructor<M>, ids: Id[], models: Record<string, any>[], ...args): Promise<Record<string, any>[]>
+  - read<M extends Model>(clazz: Constructor<M>, id: Id, ...args): Promise<Record<string, any>>
+  - readAll<M extends Model>(clazz: Constructor<M>, ids: Id[], ...args): Promise<Record<string, any>[]>
+  - update<M extends Model>(clazz: Constructor<M>, id: Id, model: Record<string, any>, ...args): Promise<Record<string, any>>
+  - updateAll<M extends Model>(clazz: Constructor<M>, ids: Id[], models: Record<string, any>[], ...args): Promise<Record<string, any>[]>
+  - delete<M extends Model>(clazz: Constructor<M>, id: Id, ...args): Promise<Record<string, any>>
+  - deleteAll<M extends Model>(clazz: Constructor<M>, ids: Id[], ...args): Promise<Record<string, any>[]>
     - Bulk variants aggregate item-level errors and throw a mapped BaseError when any failures occur.
   - raw<T = any>(rawInput: any, process: boolean): Promise<T>
     - Executes a raw Mango find request. When process=true, returns docs array; otherwise returns full find response.
-  - static parseError(err: unknown): BaseError
-    - Maps PouchDB/HTTP errors and messages into decaf-ts BaseError subtypes, including ConflictError/NotFoundError/ConnectionError.
+  - static parseError(err: Error | string, reason?: string): BaseError
+    - Public static mapper for PouchDB/HTTP errors and messages into decaf-ts BaseError subtypes, including ConflictError/NotFoundError/ConnectionError.
     - The instance method parseError delegates to the static implementation.
   - static decoration(): void
     - Registers createdByOnPouchCreateUpdate for the pouch flavour so createdBy/updatedBy fields are managed automatically.

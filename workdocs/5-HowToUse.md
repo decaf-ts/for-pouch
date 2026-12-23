@@ -1,67 +1,64 @@
 # How to Use decaf-ts / for-pouch
 
-Below are practical, valid TypeScript examples based on the repository’s tests. They cover the exported APIs of this package without duplication.
+This guide covers the public API of `@decaf-ts/for-pouch` with examples based on the repository tests.
 
-## 1) Install and Initialize a PouchAdapter
+## 1) Install and initialize a PouchAdapter
 
-You can work with a local/in-memory database (useful for tests) or a remote CouchDB-compatible server.
-
-The package expects the current PouchDB 9.x plugin line. WebSQL is not bundled here and is not part of the supported dependency set for this package.
+Use a remote CouchDB-compatible server or a local PouchDB database. Register only the PouchDB plugins you need (for example `pouchdb-adapter-http` for a remote server or `pouchdb-adapter-memory` for tests).
 
 ```ts
 import { PouchAdapter, DefaultLocalStoragePath, VERSION } from "@decaf-ts/for-pouch";
 
-// Example: Local (in-memory) PouchDB using the memory adapter plugin
-async function makeMemoryAdapter() {
-  const memory = (await import("pouchdb-adapter-memory")).default as any;
-  // Alias allows multiple DBs; useful in multi-tenant scenarios
-  const adapter = new PouchAdapter({ dbName: "local_mem_db", plugins: [memory] }, "mem-local");
-  // Accessing the client verifies plugins and initializes the PouchDB instance
-  const client: any = (adapter as any).client;
-  return adapter;
-}
+// Remote CouchDB-compatible server
+const remote = new PouchAdapter(
+  {
+    protocol: "http",
+    host: "localhost:5984",
+    couchUser: "admin",
+    couchPassword: "secret",
+    dbName: "my_database",
+    plugins: [httpPlugin],
+  },
+  "remote-1"
+);
 
-// Example: Remote CouchDB-compatible server
-async function makeRemoteAdapter() {
-  const adapter = new PouchAdapter(
-    {
-      protocol: "http",
-      host: "localhost:5984",
-      user: "admin",
-      password: "secret",
-      dbName: "my_database",
-      plugins: [],
-    },
-    "remote-1"
-  );
-  return adapter;
-}
+// Local PouchDB database using a supplied plugin
+const local = new PouchAdapter(
+  {
+    dbName: "local_db",
+    storagePath: DefaultLocalStoragePath, // "local_dbs"
+    plugins: [memoryPlugin],
+  },
+  "mem-local"
+);
 
+// Access the underlying client through the public getter
+const client = remote.getClient();
 console.log("for-pouch version:", VERSION);
 ```
 
-## 2) Model Definition with Decorators
+`PouchConfig` also accepts `user`/`password` (deprecated aliases of `couchUser`/`couchPassword`) and optional `adminUser`/`adminPassword`; the admin credentials are used when creating indexes if provided.
 
-Use decaf-ts decorators to define your schema, indexes, and target flavour. The @uses("pouch") decorator ties the model to this adapter flavour.
+## 2) Model definition with decorators
+
+Import `uses` from `@decaf-ts/decoration`, core decorators from `@decaf-ts/core`, and validation decorators from `@decaf-ts/decorator-validation`. Models used by the Pouch adapter should carry `@uses("pouch")` (or a Pouch adapter alias).
 
 ```ts
 import {
   BaseModel,
-  Repository,
   OrderDirection,
   pk,
   index,
-  uses,
 } from "@decaf-ts/core";
 import {
-  Model,
   model,
+  Model,
+  ModelArg,
   required,
   minlength,
   min,
-  type,
-  ModelArg,
 } from "@decaf-ts/decorator-validation";
+import { uses } from "@decaf-ts/decoration";
 
 @uses("pouch")
 @model()
@@ -78,10 +75,6 @@ class User extends BaseModel {
   @minlength(5)
   name!: string;
 
-  @required()
-  @type([String.name])
-  sex!: "M" | "F";
-
   constructor(arg?: ModelArg<User>) {
     super(arg);
   }
@@ -92,60 +85,50 @@ Model.setBuilder(Model.fromModel);
 
 ## 3) Basic CRUD with Repository and PouchAdapter
 
+After constructing the adapter, resolve the repository through `Repository.forModel` (or construct it explicitly).
+
 ```ts
 import { Repository } from "@decaf-ts/core";
-import { PouchAdapter } from "@decaf-ts/for-pouch";
+import { PouchAdapter, PouchRepository } from "@decaf-ts/for-pouch";
 
 async function crudExample(adapter: PouchAdapter) {
-  const repo = new Repository(adapter, User);
+  const repo = Repository.forModel(User) as PouchRepository<User>;
+  // Equivalently: const repo = new PouchRepository(adapter, User);
 
-  // Create
   const created = await repo.create(
-    new User({ name: "user_name_1", age: 20, sex: "M" })
+    new User({ name: "user_name_1", age: 20 })
   );
-
-  // Read
   const read = await repo.read(created.id);
-
-  // Update
-  const updated = await repo.update(new User({ ...created, name: "new_name" }));
-
-  // Delete
+  read.name = "new_name";
+  const updated = await repo.update(read);
   const deleted = await repo.delete(created.id);
 
   return { created, read, updated, deleted };
 }
 ```
 
-## 4) Bulk Operations (createAll, readAll, updateAll, deleteAll)
+The adapter and repository preserve revision metadata (`PersistenceKeys.METADATA`) on the returned model (and on the source model for create/update) so the next write uses the correct `_rev`.
+
+## 4) Bulk operations
 
 ```ts
 async function bulkExample(adapter: PouchAdapter) {
-  const repo = new Repository(adapter, User);
+  const repo = new PouchRepository(adapter, User);
 
-  // Create many
   const models = Array.from({ length: 5 }, (_, i) =>
-    new User({ name: `user_${i + 1}`.padEnd(6, "_"), age: 18 + i, sex: i % 2 ? "F" : "M" })
+    new User({ name: `user_${i + 1}`.padEnd(6, "_"), age: 18 + i })
   );
   const created = await repo.createAll(models);
-
-  // Read many by id
-  const ids = created.map((u) => u.id);
-  const many = await repo.readAll(ids);
-
-  // Update many
+  const many = await repo.readAll(created.map((u) => u.id));
   const updated = await repo.updateAll(
     many.map((u) => new User({ ...u, name: u.name + "_x" }))
   );
-
-  // Delete many
   const deleted = await repo.deleteAll(updated.map((u) => u.id));
   return { created, many, updated, deleted };
 }
 ```
 
-Notes:
-- Bulk methods aggregate item-level errors; if any operation fails, an error mapped via parseError is thrown.
+Bulk methods aggregate item-level errors; if any operation fails, an error mapped via `parseError` is thrown.
 
 ## 5) Querying with select(), where(), and orderBy()
 
@@ -153,24 +136,19 @@ Notes:
 import { Condition, OrderDirection } from "@decaf-ts/core";
 
 async function queryExample(adapter: PouchAdapter) {
-  const repo = new Repository(adapter, User);
+  const repo = new PouchRepository(adapter, User);
 
-  // Insert sample data
   await repo.createAll(
-    [1, 2, 3, 4, 5].map((i) => new User({ name: `user_name_${i}`, age: 18 + i % 3, sex: i % 2 ? "F" : "M" }))
+    [1, 2, 3, 4, 5].map((i) => new User({ name: `user_name_${i}`, age: 18 + (i % 3) }))
   );
 
-  // Fetch full objects
   const all = await repo.select().execute();
+  const projected = await repo.select(["age", "name"]).execute();
 
-  // Fetch only selected attributes
-  const projected = await repo.select(["age", "sex"]).execute();
-
-  // Conditional filtering
   const cond = Condition.attribute<User>("age").eq(20);
   const exactly20 = await repo.select().where(cond).execute();
 
-  // Sorting requires proper indexes (use adapter.initialize() to build from @index decorators)
+  // Sorting requires indexes; initialize() creates generated indexes for managed models
   await adapter.initialize();
   const sorted = await repo.select().orderBy(["age", OrderDirection.DSC]).execute();
 
@@ -180,71 +158,66 @@ async function queryExample(adapter: PouchAdapter) {
 
 ## 6) Pagination
 
+`paginate(...)` is asynchronous and returns a `Paginator` backed by the statement.
+
 ```ts
-import { Paginator } from "@decaf-ts/core";
+import { OrderDirection, Paginator } from "@decaf-ts/core";
 
 async function paginationExample(adapter: PouchAdapter) {
-  const repo = new Repository(adapter, User);
-
+  const repo = new PouchRepository(adapter, User);
   await adapter.initialize();
+
   const paginator: Paginator<User, any> = await repo
     .select()
     .orderBy(["id", OrderDirection.DSC])
     .paginate(10);
 
-  const page1 = await paginator.page();
+  const page1 = await paginator.page(1);
   const page2 = await paginator.next();
   return { page1, page2 };
 }
 ```
 
-## 7) Multiple Databases via Alias
+## 7) Multiple databases via alias
 
 ```ts
 import { Repository } from "@decaf-ts/core";
 import { PouchAdapter } from "@decaf-ts/for-pouch";
 
-async function multiDbExample() {
-  const memory = (await import("pouchdb-adapter-memory")).default as any;
+async function multiDbExample(memoryPlugin: any) {
+  const db1 = new PouchAdapter({ dbName: "db1", plugins: [memoryPlugin] }, "db1");
+  const db2 = new PouchAdapter({ dbName: "db2", plugins: [memoryPlugin] }, "db2");
 
-  // Two adapters with distinct aliases
-  const db1 = new PouchAdapter({ dbName: "db1", plugins: [memory] }, "db1");
-  const db2 = new PouchAdapter({ dbName: "db2", plugins: [memory] }, "db2");
-
-  // Repository.forModel can resolve by alias (after @uses("pouch") on the model)
+  // Model is decorated with @uses("pouch"); passing the alias selects the adapter
   const repo1 = Repository.forModel(User, "db1");
   const repo2 = Repository.forModel(User, "db2");
 
-  const u1 = await repo1.create(new User({ name: "A_user", age: 21, sex: "M" }));
-  const u2 = await repo2.create(new User({ name: "B_user", age: 22, sex: "F" }));
+  const u1 = await repo1.create(new User({ name: "A_user", age: 21 }));
+  const u2 = await repo2.create(new User({ name: "B_user", age: 22 }));
 
-  const again1 = await repo1.read(u1.id);
-  const again2 = await repo2.read(u2.id);
-  return { again1, again2 };
+  return { again1: await repo1.read(u1.id), again2: await repo2.read(u2.id) };
 }
 ```
 
-## 8) Using raw() for Advanced Mango Queries
+## 8) Raw Mango queries with raw()
 
 ```ts
 import { CouchDBKeys } from "@decaf-ts/for-couchdb";
 
 async function rawExample(adapter: PouchAdapter) {
-  const client: any = (adapter as any).client;
+  const client = adapter.getClient();
   await client.put({ [CouchDBKeys.ID]: "r1", type: "row", x: 1 });
   await client.put({ [CouchDBKeys.ID]: "r2", type: "row", x: 2 });
 
-  // process=true -> returns docs array only
   const docsOnly = await adapter.raw<any[]>({ selector: { type: { $eq: "row" } } }, true);
-
-  // process=false -> returns the full FindResponse
   const full = await adapter.raw<any>({ selector: { type: { $eq: "row" } } }, false);
-
   return { docsOnly, full };
 }
 ```
 
-## 9) Error Handling with parseError
+## 9) Error handling with parseError
+
+`parseError` is available on an adapter instance and as a public static method. `BaseError` lives in `@decaf-ts/db-decorators`.
 
 ```ts
 import { BaseError } from "@decaf-ts/db-decorators";
@@ -252,12 +225,10 @@ import { PouchAdapter } from "@decaf-ts/for-pouch";
 
 async function parseErrorExample(adapter: PouchAdapter) {
   try {
-    await adapter.read("tbl", "no-such-id");
+    await adapter.read(User, "no-such-id");
   } catch (e) {
-    // Convert low-level errors to decaf-ts BaseError shape
-    const parsed = PouchAdapter.parseError(e);
+    const parsed = PouchAdapter.parseError(e as Error);
     if (parsed instanceof BaseError) {
-      // handle known error types (ConflictError, NotFoundError, etc.)
       console.warn("Handled decaf error:", parsed.message);
     } else {
       throw e;
@@ -266,22 +237,36 @@ async function parseErrorExample(adapter: PouchAdapter) {
 }
 ```
 
-## 10) createdBy/updatedBy Handling via Context Flags
+## 10) createdBy/updatedBy handling via context UUID
 
-The module registers a handler that copies a context UUID into the createdBy/updatedBy fields for the pouch flavour. In advanced cases you can call the handler directly, as shown in tests.
+Importing `@decaf-ts/for-pouch` runs `PouchAdapter.decoration()`, which registers the Pouch-flavour handler that copies `context.get("UUID")` into fields decorated with `createdBy`/`updatedBy`. The adapter derives `UUID` from `PouchConfig.user` (or a random UUID when none is configured). You can also call the exported handler directly.
 
 ```ts
-import { createdByOnPouchCreateUpdate, PouchFlags } from "@decaf-ts/for-pouch";
+import { createdBy, updatedBy } from "@decaf-ts/core";
+import { BaseModel, pk } from "@decaf-ts/core";
+import { model } from "@decaf-ts/decorator-validation";
 import { Context } from "@decaf-ts/db-decorators";
+import { createdByOnPouchCreateUpdate } from "@decaf-ts/for-pouch";
+
+class AuditUser extends BaseModel {
+  @pk({ type: "String", generated: false })
+  id!: string;
+
+  @createdBy()
+  createdBy!: string;
+
+  @updatedBy()
+  updatedBy!: string;
+}
 
 class ExampleModel { createdBy?: string }
 
 async function createdByExample() {
-  const ctx = new Context<PouchFlags>().accumulate({ UUID: "user-123" });
+  const ctx = new Context<any>().accumulate({ UUID: "user-123" });
   const model = new ExampleModel();
   await createdByOnPouchCreateUpdate.call(
     {} as any,
-    ctx,
+    ctx as any,
     {} as any,
     "createdBy" as any,
     model as any
@@ -291,25 +276,36 @@ async function createdByExample() {
 }
 ```
 
-## 11) Types and Constants
+## 11) Types and constants
 
 ```ts
-import type { PouchConfig, PouchFlags } from "@decaf-ts/for-pouch";
+import type { PouchConfig, PouchFlags, PouchRepository } from "@decaf-ts/for-pouch";
 import { PouchFlavour, DefaultLocalStoragePath } from "@decaf-ts/for-pouch";
 
 const flavour: string = PouchFlavour; // "pouch"
 const defaultPath: string = DefaultLocalStoragePath; // "local_dbs"
 
 const cfg: PouchConfig = {
+  couchUser: "admin",
+  couchPassword: "secret",
+  host: "localhost:5984",
+  protocol: "http",
   dbName: "sample",
   plugins: [],
 };
 
-const flags: PouchFlags = {
-  UUID: "user-xyz",
-};
+const flags: PouchFlags = { UUID: "user-xyz" } as PouchFlags;
 ```
 
+## FAQ / Known Issues
+
+- **Why do my models lose `_rev` after create?** `for-pouch` stores revision metadata as a non-enumerable property and copies it to the returned model (and source model for create/update). Read models through the repository to get metadata before updating.
+- **Which credentials field should I use?** Prefer `couchUser`/`couchPassword`; `user`/`password` are deprecated aliases. `adminUser`/`adminPassword` are only used for index creation.
+- **Is `createdBy`/`updatedBy` different from Nano?** Yes. Pouch reads `UUID` from context/config; Nano reads the `user` object from context and writes its `name`.
+- **Do I need to call `adapter.initialize()`?** Only when you need generated indexes/views for sorting or aggregation; bulk CRUD works without it.
+- **`PouchAdapter.parseError`** is public static and delegates internally; use it to normalize PouchDB errors.
+- **Why does `(adapter as any).client` fail?** Use the public `adapter.getClient()` method instead.
+- **Does `for-pouch` support transactions?** No native transaction support; transactions are coordinated by core's semaphore-style `ContextLock` only.
 
 ## Coding Principles
 
