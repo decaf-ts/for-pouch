@@ -12,8 +12,9 @@ import {
   model,
   ModelArg,
 } from "@decaf-ts/decorator-validation";
-import { generateIndexes } from "@decaf-ts/for-couchdb";
+import { generateIndexes, generateViews } from "@decaf-ts/for-couchdb";
 import { PouchAdapter } from "../../src";
+import { getRepo } from "../integration/MethodQueryBuilderRepo";
 
 Model.setBuilder(Model.fromModel);
 
@@ -254,5 +255,110 @@ describe("PouchAdapter index lifecycle", () => {
     expect(log.error).toHaveBeenCalledWith(
       expect.stringContaining("bad view")
     );
+  });
+
+  it("awaits pending view creation before teardown and emits no console output", async () => {
+    let releaseView!: () => void;
+    const viewGate = new Promise<void>((resolve) => {
+      releaseView = resolve;
+    });
+    let signalViewStarted!: () => void;
+    const viewStarted = new Promise<void>((resolve) => {
+      signalViewStarted = resolve;
+    });
+    const client = {
+      get: jest.fn(async (id: string) => {
+        if (id === "_index") return { indexes: [] };
+        return { _rev: "1-existing" };
+      }),
+      createIndex: jest.fn(async () => ({ result: "created" })),
+      put: jest.fn(async () => {
+        signalViewStarted();
+        await viewGate;
+        return { ok: true };
+      }),
+      remove: jest.fn(async () => ({ ok: true })),
+    };
+    const { adapter } = buildAdapter(client);
+    const logSpy = jest
+      .spyOn(console, "log")
+      .mockImplementation(() => undefined);
+    const writeSpy = jest
+      .spyOn(process.stdout, "write")
+      .mockImplementation((() => true) as any);
+    try {
+      const indexPromise = adapter.ensureIndexes(PouchIndexFixture as any);
+      await viewStarted;
+
+      let teardownResolved = false;
+      const teardown = adapter.shutdown().then(() => {
+        teardownResolved = true;
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(teardownResolved).toBe(false);
+
+      releaseView();
+      await Promise.all([indexPromise, teardown]);
+      expect(teardownResolved).toBe(true);
+      expect(client.put).toHaveBeenCalledTimes(
+        generateViews([PouchIndexFixture]).length
+      );
+      expect(logSpy).not.toHaveBeenCalled();
+      expect(writeSpy).not.toHaveBeenCalled();
+    } finally {
+      writeSpy.mockRestore();
+      logSpy.mockRestore();
+    }
+  });
+
+  it("getRepo awaits index completion before returning", async () => {
+    let releaseIndex!: () => void;
+    const indexGate = new Promise<void>((resolve) => {
+      releaseIndex = resolve;
+    });
+    let signalIndexStarted!: () => void;
+    const indexStarted = new Promise<void>((resolve) => {
+      signalIndexStarted = resolve;
+    });
+    const client = {
+      get: jest.fn(async (id: string) => {
+        if (id === "_index") return { indexes: [] };
+        return { _rev: "1-existing" };
+      }),
+      createIndex: jest.fn(async () => {
+        signalIndexStarted();
+        await indexGate;
+        return { result: "created" };
+      }),
+      put: jest.fn(async () => ({ ok: true })),
+      remove: jest.fn(async () => ({ ok: true })),
+    };
+    const { adapter } = buildAdapter(client);
+    const logSpy = jest
+      .spyOn(console, "log")
+      .mockImplementation(() => undefined);
+    try {
+      let resolved = false;
+      const repoPromise = getRepo(adapter as any).then((repo) => {
+        resolved = true;
+        return repo;
+      });
+      await indexStarted;
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(resolved).toBe(false);
+
+      releaseIndex();
+      await expect(repoPromise).resolves.toBeDefined();
+      expect(resolved).toBe(true);
+      expect(client.createIndex).toHaveBeenCalled();
+      expect(
+        logSpy.mock.calls.some((args) =>
+          args.some((arg) => String(arg).includes("generateViews"))
+        )
+      ).toBe(false);
+      expect(logSpy).not.toHaveBeenCalled();
+    } finally {
+      logSpy.mockRestore();
+    }
   });
 });

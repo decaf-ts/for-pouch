@@ -1,7 +1,7 @@
 import { it } from "@decaf-ts/for-testing";
 import { Model } from "@decaf-ts/decorator-validation";
 import { Condition, OrderDirection, QueryError } from "@decaf-ts/core";
-import { getRepo } from "./MethodQueryBuilderRepo";
+import { getRepo, TestUserModel } from "./MethodQueryBuilderRepo";
 import { NanoAdapter } from "@decaf-ts/for-nano";
 import { getHttpPouch } from "../pouch";
 import type { ServerScope } from "nano";
@@ -34,7 +34,34 @@ describe("Pouch MethodQueryBuilder Decorator", () => {
     }
     adapter = await getHttpPouch(dbName, user, user_password);
 
-    userRepo = getRepo(adapter);
+    const originalIndex = (adapter as any).index.bind(adapter);
+    let indexCompleted = false;
+    const indexSpy = jest.fn(async (...models: any[]) => {
+      try {
+        return await originalIndex(...models);
+      } finally {
+        indexCompleted = true;
+      }
+    });
+    (adapter as any).index = indexSpy;
+    const logged: any[][] = [];
+    const logSpy = jest
+      .spyOn(console, "log")
+      .mockImplementation((...args: any[]) => {
+        logged.push(args);
+      });
+    try {
+      userRepo = await getRepo(adapter);
+    } finally {
+      logSpy.mockRestore();
+      delete (adapter as any).index;
+    }
+    const viewLogs = logged.filter((args) =>
+      args.some((arg) => String(arg).includes("generateViews"))
+    );
+    expect(indexSpy).toHaveBeenCalledWith(TestUserModel);
+    expect(indexCompleted).toBe(true);
+    expect(viewLogs).toEqual([]);
     await userRepo.init();
   });
 
