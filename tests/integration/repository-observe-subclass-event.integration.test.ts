@@ -42,7 +42,7 @@ class TokenModel extends Token {
 const admin = "couchdb.admin";
 const admin_password = "couchdb.admin";
 const dbName = "observer_subclass_db";
-const dbHost = "localhost:10010";
+const dbHost = process.env.POUCH_HOST || "localhost:10010";
 
 Model.setBuilder(Model.fromModel);
 

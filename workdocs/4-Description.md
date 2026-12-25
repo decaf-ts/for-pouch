@@ -50,10 +50,10 @@ API Inventory by File
     - Lazy public client getter; registers provided plugins; creates local or remote client.
   - flags(operation, model, flags?): Context<PouchFlags>
     - Prepares operation context and attaches Pouch-specific flags when required.
-  - index(models: Constructor<Model>[]): Promise<CreateIndexResponse[]>
-    - Generates remote/local indexes based on @index decorators in the given models.
-  - initialize(): Promise<CreateIndexResponse[]>
-    - Inherited via CouchDBAdapter; here used in tests to create indexes for sorting. (Called on the adapter instance.)
+  - index<M extends Model>(...models: Constructor<M>[]): Promise<void> (protected)
+    - Generates indexes and views from `@index` and view metadata in the given models using the admin client. Existing indexes reported by `_index` or rejected with HTTP 409/conflict are skipped. HTTP 500 index creation is retried up to three attempts with design-document cleanup, bounded exponential backoff (`100 * 2^attempt`, capped at 2000ms) and jitter; each index and view is handled independently and failures are logged as diagnostics without aborting the pass. Duplicate generated fields throw `IndexError` from `generateIndexes`.
+  - initialize(): Promise<void>
+    - Inherited via CouchDBAdapter; indexes the union of models registered for the adapter's flavour, its alias, and models registered through `registerModel()`/`ensureIndexes()`, coalescing per-model work and logging failures without rejecting.
   - create<M extends Model>(clazz: Constructor<M>, id: Id, model: Record<string, any>, ...args): Promise<Record<string, any>>
   - createAll<M extends Model>(clazz: Constructor<M>, ids: Id[], models: Record<string, any>[], ...args): Promise<Record<string, any>[]>
   - read<M extends Model>(clazz: Constructor<M>, id: Id, ...args): Promise<Record<string, any>>
@@ -84,4 +84,4 @@ Behavioral Notes and Design Intent
 - Querying: The core Repository composes Mango queries via select().where(Condition...).orderBy(...). PouchAdapter translates and executes these queries with PouchDB Find.
 - Pagination: Use core Paginator returned by paginate(size) on a selection. Sorting requires proper indexes.
 - Error translation: PouchAdapter.parseError normalizes errors from PouchDB/CouchDB and HTTP status codes into a stable error hierarchy for consistent handling.
-- Raw access: raw() allows advanced Mango usage or debugging by running low-level queries and choosing between processed docs or the full response.
+- Raw access: raw() allows advanced Mango usage or debugging by running low-level queries and choosing between processed docs or the full response. It waits for pending index creation to settle before running `find()` and logs server warnings once per redacted query shape with an actionable `@index`/`use_index` hint. Dedup keys use redacted selector shapes (literal leaves replaced by type tags such as `<string>` and `<number>`, never the selector values) and are retained in a bounded `BoundedWarningDedupSet` (`MAX_WARNING_DEDUP_KEYS = 1000`, oldest-key eviction), so a shape can warn again once 1000 other distinct shapes evict it.

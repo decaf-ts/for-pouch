@@ -1,13 +1,17 @@
 import "reflect-metadata";
 import { randomUUID } from "crypto";
 import {
+  BoundedWarningDedupSet,
   CouchDBAdapter,
   CouchDBKeys,
   CreateIndexRequest,
+  MAX_WARNING_DEDUP_KEYS,
+  buildRedactedMangoWarningDetails,
   generateIndexes,
   generateViews,
   MangoQuery,
   ViewResponse,
+  safeJsonStringify,
 } from "@decaf-ts/for-couchdb";
 import {
   BaseError,
@@ -33,8 +37,6 @@ import {
 import Database = PouchDB.Database;
 import Response = PouchDB.Core.Response;
 import Err = PouchDB.Core.Error;
-import IdMeta = PouchDB.Core.IdMeta;
-import GetMeta = PouchDB.Core.GetMeta;
 import { Model } from "@decaf-ts/decorator-validation";
 import BulkGetResponse = PouchDB.Core.BulkGetResponse;
 import FindResponse = PouchDB.Find.FindResponse;
@@ -153,6 +155,9 @@ export class PouchAdapter extends CouchDBAdapter<
 
   private _adminClient?: Database;
   private _pluginsRegistered = false;
+  private readonly _loggedWarnings = new BoundedWarningDedupSet(
+    MAX_WARNING_DEDUP_KEYS
+  );
 
   private registerPlugins(): void {
     if (this._pluginsRegistered) return;
@@ -276,83 +281,157 @@ export class PouchAdapter extends CouchDBAdapter<
   }
 
   /**
-   * @description Creates database indexes for the given models
-   * @summary Generates and creates indexes in the PouchDB database based on the provided model constructors.
-   * This method uses the generateIndexes utility to create index definitions and then creates them in the database.
+   * @description Creates database indexes and views for the given models
+   * @summary Generates declarations with `generateIndexes` and `generateViews` and applies them through the admin client. Existing indexes reported by `_index` or rejected with HTTP 409/conflict are skipped. Creating an index that fails with HTTP 500 is retried up to three attempts total: the matching design document is cleaned up first, then the adapter waits a bounded exponential backoff (`100 * 2^attempt`, capped at 2000ms) with half-to-full jitter and logs a warning before retrying. Each index and view is handled independently; failures are logged as diagnostics and processing continues with the remaining declarations instead of aborting the whole index pass.
    * @template M - The model type that extends Model
-   * @param models - The model constructors to create indexes for
-   * @return {Promise<void>} A promise that resolves when all indexes are created
+   * @param {...Constructor<M>} models - The model constructors to create indexes for
+   * @returns {Promise<void>} A promise that resolves after all index and view declarations have been attempted
+   * @throws {IndexError} When `generateIndexes` finds duplicate fields in a generated index
+   * @mermaid
+   * %%{init: {"theme":"base","themeVariables":{"actorBkg":"#eef4ff","actorBorder":"#a9c4f5","actorTextColor":"#1f2937","activationBkgColor":"#eef4ff","activationBorderColor":"#a9c4f5","signalColor":"#1f2937","signalTextColor":"#1f2937"}}}%%
+   * sequenceDiagram
+   *   autonumber
+   *   participant Caller
+   *   participant Adapter as PouchAdapter
+   *   participant DB as PouchDB admin client
+   *
+   *   Caller->>Adapter: index(models)
+   *   activate Adapter
+   *   Adapter->>DB: get("_index")
+   *   activate DB
+   *   DB-->>Adapter: existing index names (failure logged at debug)
+   *   deactivate DB
+   *   Adapter->>Adapter: generateIndexes(models) (validates duplicates)
+   *   loop Each generated index
+   *     alt index already known
+   *       Adapter->>Adapter: skip
+   *     else create index
+   *       Adapter->>DB: createIndex(index)
+   *       activate DB
+   *       alt created
+   *         DB-->>Adapter: response
+   *       else conflict
+   *         DB-->>Adapter: 409/conflict
+   *         Adapter->>Adapter: mark known and skip
+   *       else HTTP 500 and attempts remain
+   *         DB-->>Adapter: error
+   *         Adapter->>DB: get and remove design doc
+   *         activate DB
+   *         DB-->>Adapter: cleanup result (errors logged at debug)
+   *         deactivate DB
+   *         Adapter->>Adapter: jittered backoff (100*2^attempt, max 2000ms)
+   *         Adapter->>DB: retry createIndex(index)
+   *       else other failure or attempts exhausted
+   *         DB-->>Adapter: error
+   *         Adapter->>Adapter: log error and continue
+   *       end
+   *       deactivate DB
+   *     end
+   *   end
+   *   Adapter->>Adapter: generateViews(models)
+   *   loop Each generated view
+   *     Adapter->>DB: put(view)
+   *     activate DB
+   *     alt created
+   *       DB-->>Adapter: response
+   *     else conflict
+   *       DB-->>Adapter: existing design document
+   *       Adapter->>Adapter: update existing view with its _rev
+   *       Adapter->>DB: put(view with _rev)
+   *       DB-->>Adapter: response or logged error
+   *     else other failure
+   *       DB-->>Adapter: error
+   *       Adapter->>Adapter: log error and continue
+   *     end
+   *     deactivate DB
+   *   end
+   *   Adapter-->>Caller: resolved after all attempts
+   *   deactivate Adapter
    */
   protected override async index<M extends Model>(
     ...models: Constructor<M>[]
   ): Promise<void> {
+    const log = this.log.for(this.index);
     const client = this.getAdminClient();
+    const MAX_INDEX_ATTEMPTS = 3;
+    const indexes: CreateIndexRequest[] = generateIndexes(models);
+    const existingIndexNames = new Set<string>();
     try {
-      const MAX_INDEX_ATTEMPTS = 3;
-      const indexes: CreateIndexRequest[] = generateIndexes(models);
-      const existingIndexNames = new Set<string>();
-      try {
-        const response = await (client as any).get("_index");
-        const existing = response?.indexes || [];
-        existing.forEach((idx: any) => {
-          if (idx.name) existingIndexNames.add(idx.name);
-        });
-      } catch {
-        // ignore if _index endpoint is unavailable
-      }
-      for (const index of indexes) {
-        const indexName = index.name ?? index.ddoc ?? "index";
-        if (existingIndexNames.has(indexName)) continue;
-        let attempts = 0;
-        while (true) {
-          try {
-            await client.createIndex(index as any);
-            existingIndexNames.add(indexName);
-            break;
-          } catch (e: any) {
-            if (e?.status === 409 || e?.error === "conflict") break;
-            if (e?.status === 500) {
-              attempts += 1;
-              const docId =
-                `_design/${index.ddoc ?? indexName}`;
-              try {
-                const existing = await client.get(docId);
-                await client.remove(docId, existing._rev);
-              } catch {
-                // ignore missing doc or removal errors
-              }
-              if (attempts >= MAX_INDEX_ATTEMPTS) break;
-              await new Promise((resolve) =>
-                setTimeout(resolve, 100 * attempts)
-              );
-              continue;
-            }
-            throw e;
-          }
-        }
-      }
+      const response = await (client as any).get("_index");
+      const existing = response?.indexes || [];
+      existing.forEach((idx: any) => {
+        if (idx.name) existingIndexNames.add(idx.name);
+      });
+    } catch (e: any) {
+      log.debug(
+        `Unable to read existing Pouch indexes: ${e?.message ?? e}`
+      );
+    }
 
-      const views = generateViews(models);
-      for (const view of views) {
+    for (const index of indexes) {
+      const indexName = index.name ?? index.ddoc ?? "index";
+      if (existingIndexNames.has(indexName)) continue;
+      for (let attempt = 0; attempt < MAX_INDEX_ATTEMPTS; attempt++) {
         try {
-          await client.put(view as any);
+          await client.createIndex(index as any);
+          existingIndexNames.add(indexName);
+          break;
         } catch (e: any) {
           if (e?.status === 409 || e?.error === "conflict") {
+            existingIndexNames.add(indexName);
+            break;
+          }
+          if (e?.status === 500 && attempt + 1 < MAX_INDEX_ATTEMPTS) {
+            const docId = `_design/${index.ddoc ?? indexName}`;
+            try {
+              const existing = await client.get(docId);
+              await client.remove(docId, existing._rev);
+            } catch (cleanupError: any) {
+              log.debug(
+                `Unable to clear design doc ${docId} before retrying: ${cleanupError?.message ?? cleanupError}`
+              );
+            }
+            const backoff = Math.min(100 * 2 ** attempt, 2000);
+            const delay = Math.round(
+              backoff * (0.5 + Math.random() * 0.5)
+            );
+            log.warn(
+              `Retrying Pouch index ${indexName} after HTTP 500 (attempt ${attempt + 1}/${MAX_INDEX_ATTEMPTS}) in ${delay}ms: ${e?.message ?? e}`
+            );
+            await new Promise((resolve) => setTimeout(resolve, delay));
+            continue;
+          }
+          log.error(
+            `Failed to create Pouch index ${indexName}: ${e?.message ?? e}`
+          );
+          break;
+        }
+      }
+    }
+
+    const views = generateViews(models);
+    for (const view of views) {
+      try {
+        await client.put(view as any);
+      } catch (e: any) {
+        if (e?.status === 409 || e?.error === "conflict") {
+          try {
             const existing = await client.get(view._id);
             await client.put({
               ...(view as any),
               _rev: existing._rev,
             } as any);
-          } else {
-            throw e;
+          } catch (updateError: any) {
+            log.error(
+              `Failed to update Pouch view ${view._id}: ${updateError?.message ?? updateError}`
+            );
           }
+        } else {
+          log.error(
+            `Failed to create Pouch view ${view._id}: ${e?.message ?? e}`
+          );
         }
       }
-    } catch (e: any) {
-      console.warn(
-        "Unable to create indexes/views for PouchAdapter, proceeding without them.",
-        e
-      );
     }
   }
 
@@ -389,18 +468,9 @@ export class PouchAdapter extends CouchDBAdapter<
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     ...args: ContextualArgs<Context<PouchFlags>>
   ): Promise<Record<string, any>> {
-    let response: Response;
-    try {
-      response = await this.client.put(model);
-    } catch (e: unknown) {
-      throw this.parseError(e as Error);
-    }
-
-    if (!response.ok)
-      throw new InternalError(
-        `Failed to insert doc id: ${id} in table ${Model.tableName(tableName)}`
-      );
-    return this.assignMetadata(model, response.rev);
+    return this.persistDocument("insert", tableName, id, model, () =>
+      this.client.put(model)
+    );
   }
 
   /**
@@ -436,26 +506,8 @@ export class PouchAdapter extends CouchDBAdapter<
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     ...args: ContextualArgs<Context<PouchFlags>>
   ): Promise<Record<string, any>[]> {
-    let response: Response[] | Err[];
-    try {
-      response = await this.client.bulkDocs(models);
-    } catch (e: any) {
-      throw this.parseError(e);
-    }
-    if (!response.every((r: Response | Err) => (r as Response).ok)) {
-      const errors = response.reduce((accum: string[], el, i) => {
-        if (el.error)
-          accum.push(
-            `el ${i}: ${el.error}${el.reason ? ` - ${el.reason}` : ""}`
-          );
-        return accum;
-      }, []);
-      throw new InternalError(errors.join("\n"));
-    }
-
-    return this.assignMultipleMetadata(
-      models,
-      response.map((r) => r.rev as string)
+    return this.bulkPersistDocuments(models, () =>
+      this.client.bulkDocs(models)
     );
   }
 
@@ -491,14 +543,7 @@ export class PouchAdapter extends CouchDBAdapter<
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     ...args: ContextualArgs<Context<PouchFlags>>
   ): Promise<Record<string, any>> {
-    const _id = this.generateId(Model.tableName(tableName), id);
-    let record: IdMeta & GetMeta;
-    try {
-      record = await this.client.get(_id);
-    } catch (e: any) {
-      throw this.parseError(e);
-    }
-    return this.assignMetadata(record, record._rev);
+    return this.readDocument(tableName, id, (_id) => this.client.get(_id));
   }
 
   /**
@@ -555,49 +600,85 @@ export class PouchAdapter extends CouchDBAdapter<
 
   /**
    * @description Updates an existing document in the database
-   * @summary Updates a document in the PouchDB database using the put operation.
-   * This method handles error parsing and ensures the operation was successful.
+   * @summary Updates a document in the PouchDB database using the put operation for standard updates. When the
+   * operation context carries a `CONDITIONAL_UPDATE_GUARD`, the adapter has a configured remote `host`, and the
+   * underlying client exposes `fetch`, the method takes the guarded remote-HTTP strict conditional update path via
+   * `client.fetch` and `strictConditionalUpdate`, so the write uses a cluster quorum and a `202` response is
+   * confirmed by reading the stored `_rev` back. Unguarded updates and local PouchDB instances fall back to
+   * `client.put(model)`. This method handles error parsing and assigns the returned revision to the model metadata
+   * on both paths.
+   * @template M - The model type being updated
    * @param {string} tableName - The name of the table/collection
    * @param {string|number} id - The document ID
    * @param {Record<string, any>} model - The updated document data
    * @return {Promise<Record<string, any>>} A promise that resolves to the updated document with metadata
+   * @throws {ConflictError} If the guarded strict conditional update is rejected or superseded
+   * @throws {NotFoundError} If the guarded strict conditional update returns `404`
+   * @throws {InternalError} If the fallback `put` response is not OK
    * @mermaid
+   * %%{init: {"theme":"base","themeVariables":{"actorBkg":"#eef4ff","actorBorder":"#a9c4f5","actorTextColor":"#1f2937","activationBkgColor":"#eef4ff","activationBorderColor":"#a9c4f5","signalColor":"#1f2937","signalTextColor":"#1f2937"}}}%%
    * sequenceDiagram
-   *   participant Client
-   *   participant PouchAdapter
-   *   participant PouchDB
+   *   autonumber
+   *   participant Caller
+   *   participant Adapter as PouchAdapter
+   *   participant Transport as client.fetch
+   *   participant DB as PouchDB
    *
-   *   Client->>PouchAdapter: update(tableName, id, model)
-   *   PouchAdapter->>PouchDB: put(model)
-   *   alt Success
-   *     PouchDB-->>PouchAdapter: Response with ok=true
-   *     PouchAdapter->>PouchAdapter: assignMetadata(model, response.rev)
-   *     PouchAdapter-->>Client: Updated model with metadata
-   *   else Error
-   *     PouchDB-->>PouchAdapter: Error
-   *     PouchAdapter->>PouchAdapter: parseError(e)
-   *     PouchAdapter-->>Client: Throws error
+   *   Caller->>Adapter: update(tableName, id, model, ...args)
+   *   activate Adapter
+   *   Adapter->>Adapter: guard = conditionalUpdateGuard(...args)
+   *   alt guard present and remote host and client.fetch available
+   *     Adapter->>Transport: strictConditionalUpdate(path, init)
+   *     activate Transport
+   *     Transport-->>Adapter: {rev} or throws ConflictError / NotFoundError / InternalError
+   *     deactivate Transport
+   *     Adapter->>Adapter: assignMetadata(model, rev)
+   *   else no guard or local transport
+   *     Adapter->>DB: client.put(model)
+   *     activate DB
+   *     alt put succeeds
+   *       DB-->>Adapter: response with ok=true
+   *       deactivate DB
+   *       Adapter->>Adapter: assignMetadata(model, response.rev)
+   *     else put throws
+   *       DB-->>Adapter: error
+   *       deactivate DB
+   *       Adapter-->>Caller: throw parseError(e)
+   *     else response not OK
+   *       DB-->>Adapter: response with ok=false
+   *       deactivate DB
+   *       Adapter-->>Caller: throw InternalError
+   *     end
    *   end
+   *   Adapter-->>Caller: updated document with metadata
+   *   deactivate Adapter
    */
   override async update<M extends Model>(
     tableName: Constructor<M>,
     id: PrimaryKeyType,
     model: Record<string, any>,
-    // eslint-disable-next-line @typescript-eslint/no-unused-vars
     ...args: ContextualArgs<Context<PouchFlags>>
   ): Promise<Record<string, any>> {
-    let response: Response;
-    try {
-      response = await this.client.put(model);
-    } catch (e: any) {
-      throw this.parseError(e);
-    }
-
-    if (!response.ok)
-      throw new InternalError(
-        `Failed to update doc id: ${id} in table ${Model.tableName(tableName)}`
+    const guard = this.conditionalUpdateGuard(...args);
+    const client = this.client as any;
+    if (guard && this.config.host && typeof client?.fetch === "function") {
+      const HeadersCtor = (globalThis as any).Headers;
+      const body = await this.strictConditionalUpdate(
+        model[CouchDBKeys.ID] as string,
+        model,
+        (path, init) =>
+          client.fetch(path, {
+            ...init,
+            headers: HeadersCtor
+              ? new HeadersCtor(init.headers)
+              : init.headers,
+          })
       );
-    return this.assignMetadata(model, response.rev);
+      return this.assignMetadata(model, body.rev);
+    }
+    return this.persistDocument("update", tableName, id, model, () =>
+      this.client.put(model)
+    );
   }
 
   /**
@@ -633,26 +714,8 @@ export class PouchAdapter extends CouchDBAdapter<
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     ...args: ContextualArgs<Context<PouchFlags>>
   ): Promise<Record<string, any>[]> {
-    let response: (Response | Err)[];
-    try {
-      response = await this.client.bulkDocs(models);
-    } catch (e: any) {
-      throw this.parseError(e);
-    }
-    if (!response.every((r) => !(r as any).error)) {
-      const errors = response.reduce((accum: string[], el, i) => {
-        if ((el as any).error)
-          accum.push(
-            `el ${i}: ${(el as any).error}${(el as any).reason ? ` - ${(el as any).reason}` : ""}`
-          );
-        return accum;
-      }, []);
-      throw new InternalError(errors.join("\n"));
-    }
-
-    return this.assignMultipleMetadata(
-      models,
-      response.map((r) => r.rev as string)
+    return this.bulkPersistDocuments(models, () =>
+      this.client.bulkDocs(models)
     );
   }
 
@@ -690,15 +753,12 @@ export class PouchAdapter extends CouchDBAdapter<
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     ...args: ContextualArgs<Context<PouchFlags>>
   ): Promise<Record<string, any>> {
-    const _id = this.generateId(Model.tableName(tableName), id);
-    let record: IdMeta & GetMeta;
-    try {
-      record = await this.client.get(_id);
-      await this.client.remove(_id, record._rev);
-    } catch (e: any) {
-      throw this.parseError(e);
-    }
-    return this.assignMetadata(record, record._rev);
+    return this.deleteDocument(
+      tableName,
+      id,
+      (_id) => this.client.get(_id),
+      (_id, rev) => this.client.remove(_id, rev)
+    );
   }
 
   /**
@@ -782,11 +842,13 @@ export class PouchAdapter extends CouchDBAdapter<
 
   /**
    * @description Executes a raw Mango query against the database
-   * @summary Runs a Mango query and optionally returns only the documents array or the entire response
+   * @summary Waits for any pending index creation to settle, then runs a Mango query and optionally returns only the documents array or the entire response. When the server returns a warning, it is logged once per query shape (selector, sort, `use_index`, fields, limit, and skip) with an actionable hint to declare a matching `@index` or set `use_index` on the query.
    * @template V - The return value type
    * @param {MangoQuery} rawInput - The Mango query to execute
    * @param {boolean} [docsOnly=true] - Whether to return only the documents array
-   * @return {Promise<V>} A promise resolving the query result
+   * @param {...ContextualArgs<Context<PouchFlags>>} args - Optional contextual arguments used to resolve the logger for warning output
+   * @returns {Promise<V>} A promise resolving the query result
+   * @throws {BaseError} When the query fails and `parseError` maps the underlying error
    */
   override async raw<V>(
     rawInput: MangoQuery,
@@ -794,10 +856,27 @@ export class PouchAdapter extends CouchDBAdapter<
     ...args: ContextualArgs<Context<PouchFlags>>
   ): Promise<V> {
     try {
+      await this.settleIndexes();
       const response: FindResponse<any> = await this.client.find(rawInput as any);
       if (response.warning) {
-        const { log } = await this.logCtx(args, this.raw, true);
-        log.for(this.raw).warn(response.warning);
+        const { details, key } = buildRedactedMangoWarningDetails(
+          rawInput,
+          response.warning
+        );
+        if (this._loggedWarnings.track(key)) {
+          const { log } = await this.logCtx(args, this.raw, true);
+          log
+            .for(this.raw)
+            .warn(
+              `${response.warning} query=${safeJsonStringify(
+                {
+                  ...details,
+                  hint: "Declare a matching @index on the model or set use_index on this query.",
+                },
+                2
+              )}`
+            );
+        }
       }
       if (docsOnly) return response.docs as V;
       return response as V;

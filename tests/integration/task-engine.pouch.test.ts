@@ -1,6 +1,6 @@
 import { it } from "@decaf-ts/for-testing";
 import { ConflictError, NotFoundError } from "@decaf-ts/db-decorators";
-import { Observer } from "@decaf-ts/core";
+import { Observer, OrderDirection } from "@decaf-ts/core";
 import { Repository, Repo } from "@decaf-ts/core";
 import { Logging, LogLevel } from "@decaf-ts/logging";
 import {
@@ -37,6 +37,24 @@ function randomSuffix() {
 
 function waitForCleanup(ms: number) {
   return new Promise<void>((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitForEvents(
+  load: () => Promise<TaskEventModel[]>,
+  predicate: (events: TaskEventModel[]) => boolean,
+  timeoutMs = 30000,
+  intervalMs = 50
+): Promise<TaskEventModel[]> {
+  const deadline = Date.now() + timeoutMs;
+  let events: TaskEventModel[] = [];
+  while (Date.now() < deadline) {
+    events = await load();
+    if (predicate(events)) return events;
+    await waitForCleanup(intervalMs);
+  }
+  throw new Error(
+    `Timed out after ${timeoutMs}ms waiting for persisted task events (observed ${events.length})`
+  );
 }
 
 async function createPouchTestResources(prefix: string) {
@@ -287,7 +305,24 @@ describe("Pouch task engine integration", () => {
     const { task, tracker } = await engine.push(composite, true);
     await tracker.resolve();
 
-    const allEvents = await eventRepo.select().execute();
+    const allEvents = await waitForEvents(
+      () => eventRepo.select().execute(),
+      (events) => {
+        const taskEvents = events.filter((evt) => evt.taskId === task.id);
+        return (
+          taskEvents.length > 0 &&
+          taskEvents.some(
+            (evt) => evt.classification === TaskEventType.STATUS
+          ) &&
+          taskEvents.some((evt) => evt.classification === TaskEventType.LOG) &&
+          taskEvents.some(
+            (evt) =>
+              evt.classification === TaskEventType.STATUS &&
+              evt.payload?.status === TaskStatus.SUCCEEDED
+          )
+        );
+      }
+    );
     const taskEvents = allEvents.filter((evt) => evt.taskId === task.id);
 
     expect(taskEvents.length).toBeGreaterThan(0);
@@ -304,6 +339,48 @@ describe("Pouch task engine integration", () => {
     console.log("taskEvents payloads", taskEvents.map((evt) => evt.payload));
     console.log("statusPayloads", statusPayloads);
     expect(statusPayloads).toContain(TaskStatus.SUCCEEDED);
+  });
+
+  it("runs task engine and task model query paths without CouchDB find warnings", async () => {
+    const client = (adapter as any).client;
+    const originalFind = client.find.bind(client);
+    const findWarnings: string[] = [];
+    const findSpy = jest
+      .spyOn(client, "find")
+      .mockImplementation(async (query: any) => {
+        const response = await originalFind(query);
+        if (response?.warning) findWarnings.push(String(response.warning));
+        return response;
+      });
+    try {
+      const toSubmit = new TaskBuilder()
+        .setClassification("pouch-simple-task")
+        .setInput({ value: 2 })
+        .build();
+      const { task, tracker } = await engine.push(toSubmit, true);
+      await tracker.resolve();
+
+      const found = await taskRepo.findBy(
+        "classification",
+        "pouch-simple-task"
+      );
+      expect(found.some((t) => t.id === task.id)).toBe(true);
+      await taskRepo.paginateBy("createdAt", OrderDirection.ASC, {
+        offset: 0,
+        limit: 5,
+      });
+
+      const eventRepo = Repository.forModel(TaskEventModel, adapter.alias);
+      const events = await eventRepo.findBy("taskId", task.id);
+      expect(events.length).toBeGreaterThan(0);
+      await eventRepo.paginateBy("ts", OrderDirection.DSC, {
+        offset: 0,
+        limit: 5,
+      });
+      expect(findWarnings).toEqual([]);
+    } finally {
+      findSpy.mockRestore();
+    }
   });
 
   it("attaches a custom logger and flushes raw logs", async () => {
@@ -355,4 +432,59 @@ describe("Pouch task engine integration", () => {
       infoSpy.mockRestore();
     }
   });
+
+  it("persists non-empty logTail and LOG events with raw messages (no level/timestamp prefixes or duplicates)", async () => {
+    const toSubmit = new TaskBuilder()
+      .setClassification("pouch-progress-task")
+      .setInput({ value: 2 })
+      .build();
+    const { task, tracker } = await engine.push(toSubmit, true);
+    await expect(tracker.resolve()).resolves.toBe(9);
+
+    const persisted = await taskRepo.read(task.id);
+    expect(persisted.status).toBe(TaskStatus.SUCCEEDED);
+    const logs = persisted.logTail ?? [];
+    expect(logs.length).toBeGreaterThan(0);
+    const expected = [
+      "pouch-progress-task: before step 1",
+      "pouch-progress-task: before step 2",
+      "pouch-progress-task: finished",
+    ];
+    for (const msg of expected) {
+      expect(logs.filter((entry) => entry.msg === msg)).toHaveLength(1);
+    }
+    for (const entry of logs) {
+      expect(entry.step).toBeUndefined();
+      expect(entry.ts).toBeDefined();
+      expect(entry.msg).not.toMatch(/INFO|WARN|ERROR|DEBUG|\d{4}-\d{2}-\d{2}/);
+    }
+
+    const eventRepo = Repository.forModel(TaskEventModel, adapter.alias);
+    const events = await eventRepo.findBy("taskId", task.id);
+    const logEvents = events.filter(
+      (evt) => evt.classification === TaskEventType.LOG
+    );
+    expect(logEvents.length).toBeGreaterThan(0);
+    const payloadEntries = logEvents.flatMap((evt) => {
+      const payload: any = evt.payload;
+      if (typeof payload === "string") {
+        try {
+          return JSON.parse(payload) as any[];
+        } catch {
+          return [];
+        }
+      }
+      return (payload ?? []) as any[];
+    });
+    for (const msg of expected) {
+      expect(payloadEntries.filter((entry) => entry.msg === msg)).toHaveLength(1);
+    }
+    expect(
+      payloadEntries.every(
+        (entry) =>
+          typeof entry.msg === "string" &&
+          !/INFO|WARN|ERROR|DEBUG|\d{4}-\d{2}-\d{2}/.test(entry.msg)
+      )
+    ).toBe(true);
+  }, 60000);
 });

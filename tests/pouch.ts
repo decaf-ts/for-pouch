@@ -8,7 +8,7 @@ export async function normalizeImport<T>(
 }
 
 const protocol = "http";
-const apiEndpoint = "localhost:10010";
+const apiEndpoint = process.env.POUCH_HOST || "localhost:10010";
 
 export async function getHttpPouch(
   dbName: string,

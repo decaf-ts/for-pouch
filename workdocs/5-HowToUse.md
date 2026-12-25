@@ -148,7 +148,7 @@ async function queryExample(adapter: PouchAdapter) {
   const cond = Condition.attribute<User>("age").eq(20);
   const exactly20 = await repo.select().where(cond).execute();
 
-  // Sorting requires indexes; initialize() creates generated indexes for managed models
+  // Sorting requires indexes; initialize() creates generated indexes for flavour, alias, and repository-registered models
   await adapter.initialize();
   const sorted = await repo.select().orderBy(["age", OrderDirection.DSC]).execute();
 
@@ -302,7 +302,9 @@ const flags: PouchFlags = { UUID: "user-xyz" } as PouchFlags;
 - **Why do my models lose `_rev` after create?** `for-pouch` stores revision metadata as a non-enumerable property and copies it to the returned model (and source model for create/update). Read models through the repository to get metadata before updating.
 - **Which credentials field should I use?** Prefer `couchUser`/`couchPassword`; `user`/`password` are deprecated aliases. `adminUser`/`adminPassword` are only used for index creation.
 - **Is `createdBy`/`updatedBy` different from Nano?** Yes. Pouch reads `UUID` from context/config; Nano reads the `user` object from context and writes its `name`.
-- **Do I need to call `adapter.initialize()`?** Only when you need generated indexes/views for sorting or aggregation; bulk CRUD works without it.
+- **Do I need to call `adapter.initialize()`?** Only when you need generated indexes/views for sorting or aggregation; bulk CRUD works without it. Initialization indexes the union of models registered for the adapter's flavour, its alias, and repository-registered models; repositories register their model automatically through `registerModel()`. Existing indexes are skipped, HTTP 500 index creation is retried up to three times with jittered exponential backoff (capped at 2000ms) after cleaning the design document, and individual index/view failures are logged without aborting the pass.
+- **Why is my query warning logged only once?** Server warnings from `raw()` are deduplicated per redacted query shape (redacted selector, sort, `use_index`, fields, limit, skip) and include a hint to declare a matching `@index` or set `use_index`. The selector is reduced by `redactSelectorShape` to type-tagged placeholders (`<string>`, `<number>`, …), so literal values are never written to logs. Dedup uses a bounded `BoundedWarningDedupSet` (`MAX_WARNING_DEDUP_KEYS = 1000`, oldest-key eviction), so the same shape logs again only after 1000 other distinct shapes evict it.
+- **How does the index planner choose `use_index`?** The inherited CouchDB planner only attaches candidates CouchDB can legally use: every index field must be selector-constrained, fields before the first sort field must be strict equality (a direct value or `$eq`, not `$in`), sort fields must be contiguous in index order, and trailing fields must be constrained by equality, `$in`, or range operators; unusable candidates are skipped, so due-delivery `status $in` sorted by `nextAttemptAt` selects the `nextAttemptAt` self-index.
 - **`PouchAdapter.parseError`** is public static and delegates internally; use it to normalize PouchDB errors.
 - **Why does `(adapter as any).client` fail?** Use the public `adapter.getClient()` method instead.
 - **Does `for-pouch` support transactions?** No native transaction support; transactions are coordinated by core's semaphore-style `ContextLock` only.
