@@ -206,6 +206,83 @@ describe("PouchAdapter CRUD delegation regressions", () => {
     expect(fetch.mock.calls[1][1].method).toBe("PUT");
   });
 
+  it("advertises conditional update support and rejects the CAS loser in concurrent guarded updates", async () => {
+    const put = jest.fn();
+    let putCount = 0;
+    const fetch = jest.fn().mockImplementation(async (_path: string, init: any) => {
+      if (init.method === "GET") {
+        return {
+          status: 200,
+          json: async () => ({ cluster: { n: 3 } }),
+        };
+      }
+      putCount += 1;
+      if (putCount === 1) {
+        return {
+          status: 201,
+          json: async () => ({ ok: true, rev: "2-winner" }),
+        };
+      }
+      return {
+        status: 409,
+        json: async () => ({
+          error: "conflict",
+          reason: "Document update conflict.",
+        }),
+      };
+    });
+    const config = {
+      host: "localhost:10010",
+      user: "u",
+      password: "p",
+      dbName: "db",
+    };
+    const adapterA = buildAdapter({ put, fetch }, config);
+    const adapterB = buildAdapter({ put, fetch }, config);
+
+    expect(adapterA.supportsConditionalUpdate()).toBe(true);
+
+    const guard = (() => true) as any;
+    const modelA: any = withRev(
+      { [CouchDBKeys.ID]: qualifiedId("1"), leaseOwner: "worker-a" },
+      "1-old"
+    );
+    const modelB: any = withRev(
+      { [CouchDBKeys.ID]: qualifiedId("1"), leaseOwner: "worker-b" },
+      "1-old"
+    );
+    const settled = await Promise.allSettled([
+      adapterA.update(PouchCrudModel, "1", modelA, guardedCtx(guard)),
+      adapterB.update(PouchCrudModel, "1", modelB, guardedCtx(guard)),
+    ]);
+    const fulfilled = settled.filter((r) => r.status === "fulfilled");
+    const rejected = settled.filter(
+      (r): r is PromiseRejectedResult => r.status === "rejected"
+    );
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect(rejected[0].reason).toBeInstanceOf(ConflictError);
+    expect(put).not.toHaveBeenCalled();
+    expect(putCount).toBe(2);
+  });
+
+  it("falls back to put when a guard is present but no remote transport is configured", async () => {
+    const put = jest.fn().mockResolvedValue({ ok: true, rev: "5-fallback" });
+    const adapter = buildAdapter({ put });
+    const model: any = withRev(
+      { [CouchDBKeys.ID]: qualifiedId("1"), name: "fallback" },
+      "1-old"
+    );
+    const res = await adapter.update(
+      PouchCrudModel,
+      "1",
+      model,
+      guardedCtx((() => true) as any)
+    );
+    expect(put).toHaveBeenCalledTimes(1);
+    expect((res as any)[PersistenceKeys.METADATA]).toBe("5-fallback");
+  });
+
   it("updateAll assigns metadata and aggregates bulk errors", async () => {
     const ok = buildAdapter({
       bulkDocs: jest.fn().mockResolvedValue([
