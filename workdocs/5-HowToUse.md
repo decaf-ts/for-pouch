@@ -297,6 +297,8 @@ const cfg: PouchConfig = {
 const flags: PouchFlags = { UUID: "user-xyz" } as PouchFlags;
 ```
 
+`PouchFlags` also mirrors the CouchDB aggregate fallback flags: `aggregateFallback` (`"paged"` by default, or `"error"` to throw `QueryError` before any manual aggregate scan), `aggregateMaxDocs` (default `50000`; `0`, negative, or `Infinity` disables the guard), and `aggregatePageSize` (default `1000`). Pouch inherits CouchDB view compilation and the bounded paginated Mango fallback through the shared `CouchDBStatement`; manual fallback scans page with `skip`/`limit`, ignore PouchDB's hardcoded `bookmark: "nil"` sentinel, and emit a deduplicated warning instead of silently downloading an unbounded result set. Pass them through `repo.override({ aggregateFallback: "error" })` or `adapter.Statement({ aggregateFallback: "error", aggregateMaxDocs: 10_000 })`.
+
 ## FAQ / Known Issues
 
 - **Why do my models lose `_rev` after create?** `for-pouch` stores revision metadata as a non-enumerable property and copies it to the returned model (and source model for create/update). Read models through the repository to get metadata before updating.

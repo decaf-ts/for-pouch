@@ -25,6 +25,9 @@ API Inventory by File
 - interface PouchFlags extends AdapterFlags
   - UUID: string — a per-operation/user identifier injected in Context and used by createdBy/updatedBy decoration.
   - forceNamedIndexes?: boolean — attach generated named CouchDB indexes to Mango queries (defaults to enabled).
+  - aggregateFallback?: "paged" | "error" — fallback strategy for aggregates and `groupBy` queries that cannot be served by a view (default `"paged"`; `"error"` throws `QueryError` before any manual scan).
+  - aggregateMaxDocs?: number — maximum documents/rows a manual aggregate scan or `reduce: false` view/`groupBy` fetch may read before failing with `QueryError` (default `50000`; `0`, negative, or `Infinity` disables the guard).
+  - aggregatePageSize?: number — page size for `skip`/`limit` pagination in the manual fallback (default `1000`; PouchDB's hardcoded `bookmark: "nil"` is ignored).
 - type PouchConfig
   - couchUser?: string / couchPassword?: string — current remote credentials.
   - user?: string / password?: string — deprecated aliases for couchUser/couchPassword.
@@ -85,3 +88,4 @@ Behavioral Notes and Design Intent
 - Pagination: Use core Paginator returned by paginate(size) on a selection. Sorting requires proper indexes.
 - Error translation: PouchAdapter.parseError normalizes errors from PouchDB/CouchDB and HTTP status codes into a stable error hierarchy for consistent handling.
 - Raw access: raw() allows advanced Mango usage or debugging by running low-level queries and choosing between processed docs or the full response. It waits for pending index creation to settle before running `find()` and logs server warnings once per redacted query shape with an actionable `@index`/`use_index` hint. Dedup keys use redacted selector shapes (literal leaves replaced by type tags such as `<string>` and `<number>`, never the selector values) and are retained in a bounded `BoundedWarningDedupSet` (`MAX_WARNING_DEDUP_KEYS = 1000`, oldest-key eviction), so a shape can warn again once 1000 other distinct shapes evict it.
+- Aggregation: Pouch inherits CouchDB aggregate view compilation and the bounded paginated Mango fallback through the shared `CouchDBStatement`. Filtered scalar, distinct, and `avg` aggregates compile to view reducers when possible; `groupBy` prefers eligible `@groupBy` views with `reduce: false` and otherwise uses the bounded fallback (its paged scans skip PouchDB's `"nil"` bookmark sentinel). Grouping returns prototype-safe own-property objects, so keys such as `__proto__`, `constructor`, `toString`, and `hasOwnProperty` are safe. Manual fallback emits a deduplicated warning and throws `QueryError` when `aggregateMaxDocs` is exceeded or `aggregateFallback: "error"` is set, preventing unbounded full downloads.
