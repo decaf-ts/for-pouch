@@ -20,7 +20,7 @@ import { uses } from "@decaf-ts/decoration";
 import { NanoAdapter } from "@decaf-ts/for-nano";
 import { PouchAdapter } from "../../src/adapter";
 import { PouchFlavour } from "../../src/constants";
-import { getHttpPouch } from "../pouch";
+import { getHttpPouch, waitForPouchConsistency } from "../pouch";
 
 Model.setBuilder(Model.fromModel);
 
@@ -128,6 +128,10 @@ describe("Pouch repository aggregate operations", () => {
       });
     });
     bulk = await repo.createAll(models);
+    await waitForPouchConsistency(
+      () => repo.count().execute(),
+      (count) => count === models.length
+    );
   });
 
   afterAll(async () => {

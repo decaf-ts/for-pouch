@@ -27,7 +27,7 @@ import { ConflictError } from "@decaf-ts/db-decorators";
 import { NanoAdapter } from "@decaf-ts/for-nano";
 import { PouchAdapter } from "../../src";
 import { PouchFlavour } from "../../src/constants";
-import { getHttpPouch } from "../pouch";
+import { getHttpPouch, waitForPouchConsistency } from "../pouch";
 
 Model.setBuilder(Model.fromModel);
 
@@ -220,6 +220,10 @@ describe("Pouch repository aggregate view and fallback paths", () => {
       });
     });
     docs = await repo.createAll(models);
+    await waitForPouchConsistency(
+      () => repo.count().execute(),
+      (count) => count === models.length
+    );
   });
 
   afterEach(() => {

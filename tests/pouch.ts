@@ -55,3 +55,31 @@ export async function getLocalPouch(dbName: string, alias?: string) {
     alias
   );
 }
+
+const maxConsistencyAttempts = 20;
+
+function consistencyDelay(attempt: number) {
+  return new Promise<void>((resolve) =>
+    setTimeout(resolve, Math.min(50 * (attempt + 1), 500))
+  );
+}
+
+export async function waitForPouchConsistency<T>(
+  read: () => Promise<T>,
+  predicate: (value: T) => boolean,
+  requiredConsecutive = 2
+): Promise<T> {
+  let value: T;
+  let consecutive = 0;
+  for (let attempt = 0; attempt < maxConsistencyAttempts; attempt++) {
+    value = await read();
+    if (predicate(value)) {
+      consecutive += 1;
+      if (consecutive >= requiredConsecutive) return value;
+    } else {
+      consecutive = 0;
+    }
+    await consistencyDelay(attempt);
+  }
+  return value!;
+}
