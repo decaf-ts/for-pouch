@@ -31,7 +31,7 @@ This package targets the current PouchDB 9.x plugin line. WebSQL is not included
 
 Documentation available [here](https://decaf-ts.github.io/for-pouch/)
 
-Minimal size: 25.7 KB kb gzipped
+Minimal size: 2.7 KB kb gzipped
 
 
 # decaf-ts / for-pouch — Detailed Description
